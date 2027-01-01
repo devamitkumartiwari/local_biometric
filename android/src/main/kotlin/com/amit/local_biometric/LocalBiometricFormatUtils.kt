@@ -39,13 +39,16 @@ object LocalBiometricFormatUtils {
         return String(hexChars)
     }
 
+    // Strict: pairs of ASCII hex digits, no separators. Anything else is invalidInput
+    // (IllegalArgumentException), not an IndexOutOfBounds crash or silently wrong bytes.
     private fun hexToBytes(hex: String): ByteArray {
-        val len = hex.length
-        val data = ByteArray(len / 2)
-        var i = 0
-        while (i < len) {
-            data[i / 2] = ((Character.digit(hex[i], 16) shl 4) + Character.digit(hex[i + 1], 16)).toByte()
-            i += 2
+        require(hex.length % 2 == 0) { "Hex payload must have an even number of digits" }
+        val data = ByteArray(hex.length / 2)
+        for (i in data.indices) {
+            val hi = Character.digit(hex[i * 2], 16)
+            val lo = Character.digit(hex[i * 2 + 1], 16)
+            require(hi >= 0 && lo >= 0 && hex[i * 2].code < 128 && hex[i * 2 + 1].code < 128) { "Payload is not valid hex" }
+            data[i] = ((hi shl 4) + lo).toByte()
         }
         return data
     }

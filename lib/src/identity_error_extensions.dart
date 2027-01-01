@@ -19,6 +19,10 @@ extension IdentityErrorX on IdentityError {
       case IdentityError.systemCanceled:
       case IdentityError.promptError:
       case IdentityError.notInteractive:
+      case IdentityError.timeout:
+      case IdentityError.unableToProcess:
+      case IdentityError.vendorError:
+      case IdentityError.keyNotAuthorized:
         return true;
       case IdentityError.notAvailable:
       case IdentityError.notEnrolled:
@@ -32,6 +36,8 @@ extension IdentityErrorX on IdentityError {
       case IdentityError.notSupported:
       case IdentityError.keyAlreadyExists:
       case IdentityError.passcodeNotSet:
+      // The user chose the fallback button: show your alternative sign-in, don't re-prompt.
+      case IdentityError.userFallback:
         return false;
     }
   }
@@ -76,6 +82,16 @@ extension IdentityErrorX on IdentityError {
         return "That didn't match. Try again.";
       case IdentityError.notInteractive:
         return 'Authentication could not be shown right now.';
+      case IdentityError.timeout:
+        return 'Authentication timed out. Try again.';
+      case IdentityError.unableToProcess:
+        return "Couldn't read your biometric. Try again.";
+      case IdentityError.vendorError:
+        return 'Biometric authentication had a problem. Try again.';
+      case IdentityError.keyNotAuthorized:
+        return "Authentication didn't unlock the key. Try again, using your fingerprint if you can.";
+      case IdentityError.userFallback:
+        return 'Use another way to sign in.';
     }
   }
 }

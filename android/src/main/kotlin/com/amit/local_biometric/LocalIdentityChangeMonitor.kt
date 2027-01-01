@@ -52,9 +52,7 @@ class LocalIdentityChangeMonitor(private val context: Context, private val ident
                 
                 for (alias in aliases) {
                     val entry = ks.getEntry(alias, null) as? KeyStore.PrivateKeyEntry ?: continue
-                    val pub = entry.certificate.publicKey
-                    val alg = if (pub.algorithm == "RSA") "SHA256withRSA" else "SHA256withECDSA"
-                    val sig = Signature.getInstance(alg)
+                    val sig = Signature.getInstance(LocalCryptographyProvider.signatureAlgorithm(entry.certificate.publicKey))
                     try {
                         sig.initSign(entry.privateKey)
                     } catch (e: Exception) {

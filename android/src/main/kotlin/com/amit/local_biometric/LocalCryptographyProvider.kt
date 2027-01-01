@@ -1,104 +1,131 @@
 package com.amit.local_biometric
 
-import android.content.Context
 import androidx.biometric.BiometricPrompt
-import java.io.File
 import java.security.*
+import java.security.interfaces.ECPublicKey
+import java.security.interfaces.RSAKey
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.MGF1ParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.OAEPParameterSpec
+import javax.crypto.spec.PSource
 import javax.crypto.spec.SecretKeySpec
 
-class LocalCryptographyProvider(private val context: Context) {
+class LocalCryptographyProvider(private val manager: LocalBiometricManager) {
 
-    fun getMasterCipherForEncryption(keyAlias: String?): Cipher {
-        val ks = KeyStore.getInstance(LocalBiometricConstants.KEYSTORE_PROVIDER).apply { load(null) }
-        val masterKey = ks.getKey(LocalBiometricConstants.masterKeyAlias(keyAlias), null) as? SecretKey
-            ?: throw IllegalStateException("Master key not found")
-        return Cipher.getInstance("AES/GCM/NoPadding").apply {
-            init(Cipher.ENCRYPT_MODE, masterKey)
+    companion object {
+        // SHA-384 for P-384 keys (ES384), SHA-256 for everything else.
+        fun signatureAlgorithm(publicKey: PublicKey): String = when (publicKey) {
+            is ECPublicKey -> if (publicKey.params.curve.field.fieldSize > 256) "SHA384withECDSA" else "SHA256withECDSA"
+            else -> "SHA256withRSA"
+        }
+
+        fun keySizeBits(publicKey: PublicKey): Long = when (publicKey) {
+            is RSAKey -> publicKey.modulus.bitLength().toLong()
+            is ECPublicKey -> publicKey.params.curve.field.fieldSize.toLong()
+            else -> 0L
         }
     }
 
-    fun getMasterCipherForDecryption(keyAlias: String?): Cipher? {
-        val wrapped = File(context.filesDir, LocalBiometricConstants.ecWrappedFilename(keyAlias)).let {
-            if (it.exists()) it.readBytes() else return null
-        }
-        if (wrapped.size < LocalBiometricConstants.GCM_IV_SIZE + 1) return null
+    // Hybrid EC enrollment: creates the ephemeral P-256 decryption key pair and a fresh AES-256 key
+    // in app memory, and encrypts the decryption key's PKCS#8 bytes with it (AES-GCM). The caller
+    // imports the AES key into the Keystore as decrypt-only (LocalBiometricManager.importMasterKey)
+    // and must zero it afterwards. Needs no prompt, so enrollment can finish without touching the
+    // old identity until everything that can be prepared up front has been.
+    data class SealedDecryptionKey(val wrapped: ByteArray, val publicKey: ByteArray, val aesKey: ByteArray)
 
-        val iv = wrapped.copyOfRange(0, LocalBiometricConstants.GCM_IV_SIZE)
-        val ks = KeyStore.getInstance(LocalBiometricConstants.KEYSTORE_PROVIDER).apply { load(null) }
-        val masterKey = ks.getKey(LocalBiometricConstants.masterKeyAlias(keyAlias), null) as? SecretKey ?: return null
-        
-        return Cipher.getInstance("AES/GCM/NoPadding").apply {
-            init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(LocalBiometricConstants.GCM_TAG_BITS, iv))
-        }
-    }
-
-    fun sealDecryptionKey(cipher: Cipher): Pair<ByteArray, ByteArray> {
+    fun sealDecryptionKey(): SealedDecryptionKey {
         val kpg = KeyPairGenerator.getInstance("EC")
         kpg.initialize(ECGenParameterSpec("secp256r1"), SecureRandom())
         val kp = kpg.generateKeyPair()
 
+        val aesKey = ByteArray(LocalBiometricConstants.AES_KEY_SIZE).also { SecureRandom().nextBytes(it) }
+        val iv = ByteArray(LocalBiometricConstants.GCM_IV_SIZE).also { SecureRandom().nextBytes(it) }
         val privBytes = kp.private.encoded
-        val pubBytes = kp.public.encoded
-
         return try {
-            val encrypted = cipher.doFinal(privBytes)
-            val iv = cipher.iv ?: throw IllegalStateException("Cipher IV missing")
-            val wrapped = ByteArray(iv.size + encrypted.size)
-            System.arraycopy(iv, 0, wrapped, 0, iv.size)
-            System.arraycopy(encrypted, 0, wrapped, iv.size, encrypted.size)
-            Pair(wrapped, pubBytes)
+            val encrypted = Cipher.getInstance("AES/GCM/NoPadding").run {
+                init(Cipher.ENCRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(LocalBiometricConstants.GCM_TAG_BITS, iv))
+                doFinal(privBytes)
+            }
+            SealedDecryptionKey(iv + encrypted, kp.public.encoded, aesKey)
+        } catch (e: Exception) {
+            aesKey.fill(0)
+            throw e
         } finally {
             privBytes.fill(0)
         }
     }
 
-    fun prepareSignature(keyAlias: String?, mode: LocalKeyMode): BiometricPrompt.CryptoObject {
-        val ks = KeyStore.getInstance(LocalBiometricConstants.KEYSTORE_PROVIDER).apply { load(null) }
-        val alias = LocalBiometricConstants.identityKeyAlias(keyAlias)
-        val entry = ks.getEntry(alias, null) as? KeyStore.PrivateKeyEntry
-            ?: throw IllegalStateException("Key not found")
+    fun getMasterCipherForDecryption(keyAlias: String?): Cipher? {
+        val wrapped = manager.readIdentityFile(LocalBiometricConstants.ecWrappedFilename(keyAlias)) ?: return null
+        if (wrapped.size < LocalBiometricConstants.GCM_IV_SIZE + 1) return null
 
-        val algorithm = if (mode == LocalKeyMode.RSA) "SHA256withRSA" else "SHA256withECDSA"
-        val sig = Signature.getInstance(algorithm)
+        val iv = wrapped.copyOfRange(0, LocalBiometricConstants.GCM_IV_SIZE)
+        val ks = KeyStore.getInstance(LocalBiometricConstants.KEYSTORE_PROVIDER).apply { load(null) }
+        val masterKey = ks.getKey(LocalBiometricConstants.masterKeyAlias(keyAlias), null) as? SecretKey ?: return null
+
+        return Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(LocalBiometricConstants.GCM_TAG_BITS, iv))
+        }
+    }
+
+    // RSA-OAEP with SHA-256 as the main digest and MGF1-SHA-1, spelled out rather than left to
+    // the transformation name: AndroidKeyStore only supports SHA-1 for MGF1 on keys created
+    // without setMgf1Digests (API 34+), and this is what "OAEPWithSHA-256AndMGF1Padding" already
+    // resolved to there. Servers must encrypt for Android with exactly these parameters (iOS and
+    // macOS use MGF1-SHA-256; see doc/advanced.md).
+    fun getRsaDecryptCipher(keyAlias: String?): Cipher {
+        val entry = manager.privateKeyEntry(keyAlias) ?: throw IllegalStateException("Key not found")
+        return Cipher.getInstance("RSA/ECB/OAEPPadding").apply {
+            init(
+                Cipher.DECRYPT_MODE,
+                entry.privateKey,
+                OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT)
+            )
+        }
+    }
+
+    fun prepareSignature(keyAlias: String?): BiometricPrompt.CryptoObject {
+        val entry = manager.privateKeyEntry(keyAlias) ?: throw IllegalStateException("Key not found")
+        val sig = Signature.getInstance(signatureAlgorithm(entry.certificate.publicKey))
         sig.initSign(entry.privateKey)
         return BiometricPrompt.CryptoObject(sig)
     }
 
     fun getPublicKey(keyAlias: String?): PublicKey {
-        val ks = KeyStore.getInstance(LocalBiometricConstants.KEYSTORE_PROVIDER).apply { load(null) }
-        val entry = ks.getEntry(LocalBiometricConstants.identityKeyAlias(keyAlias), null) as? KeyStore.PrivateKeyEntry
-            ?: throw IllegalStateException("Key not found")
+        val entry = manager.privateKeyEntry(keyAlias) ?: throw IllegalStateException("Key not found")
         return entry.certificate.publicKey
     }
 
     // The HYBRID_EC decrypt path's public key: the ephemeral EC public key persisted alongside
-    // the wrapped private key by sealDecryptionKey/enrollIdentity (LocalBiometricConstants.ecPubFilename).
-    // Not secret, so this is a plain file read -- no biometric prompt needed, letting
-    // getIdentityStatus report it cheaply.
+    // the wrapped private key at enrollment (LocalBiometricConstants.ecPubFilename). Not secret,
+    // so this is a plain file read -- no biometric prompt needed, letting getIdentityStatus
+    // report it cheaply.
     fun getDecryptingPublicKey(keyAlias: String?): PublicKey? {
-        val file = File(context.filesDir, LocalBiometricConstants.ecPubFilename(keyAlias))
-        if (!file.exists()) return null
+        val bytes = manager.readIdentityFile(LocalBiometricConstants.ecPubFilename(keyAlias)) ?: return null
         return try {
-            KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(file.readBytes()))
+            KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(bytes))
         } catch (e: Exception) {
             null
         }
     }
 
-    fun performHybridDecryption(
-        keyAlias: String?,
-        unwrapCipher: Cipher,
-        payload: String,
-        format: IdentityPayloadFormat
-    ): String {
-        val wrapped = File(context.filesDir, LocalBiometricConstants.ecWrappedFilename(keyAlias)).readBytes()
+    // Checked before prompting, so a malformed ciphertext doesn't cost the user a biometric scan.
+    fun validateHybridPayload(data: ByteArray) {
+        require(data.size > LocalBiometricConstants.EC_PUBKEY_SIZE + LocalBiometricConstants.GCM_TAG_BYTES) {
+            "Payload is too short to be an ECIES ciphertext"
+        }
+        require(data[0] == 0x04.toByte()) { "Payload doesn't start with an uncompressed P-256 point" }
+    }
+
+    fun performHybridDecryption(keyAlias: String?, unwrapCipher: Cipher, data: ByteArray): ByteArray {
+        val wrapped = manager.readIdentityFile(LocalBiometricConstants.ecWrappedFilename(keyAlias))
+            ?: throw IllegalStateException("Wrapped decryption key missing")
         val encryptedKey = wrapped.copyOfRange(LocalBiometricConstants.GCM_IV_SIZE, wrapped.size)
 
         var privBytes: ByteArray? = null
@@ -106,7 +133,6 @@ class LocalCryptographyProvider(private val context: Context) {
             privBytes = unwrapCipher.doFinal(encryptedKey)
             val priv = KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(privBytes))
 
-            val data = LocalBiometricFormatUtils.parsePayload(payload, format)
             val ephemeralPubBytes = data.copyOfRange(0, LocalBiometricConstants.EC_PUBKEY_SIZE)
             val cipherWithTag = data.copyOfRange(LocalBiometricConstants.EC_PUBKEY_SIZE, data.size)
 
@@ -126,11 +152,10 @@ class LocalCryptographyProvider(private val context: Context) {
 
             return try {
                 val aesKey = SecretKeySpec(aesKeyBytes, "AES")
-                val decrypted = Cipher.getInstance("AES/GCM/NoPadding").run {
+                Cipher.getInstance("AES/GCM/NoPadding").run {
                     init(Cipher.DECRYPT_MODE, aesKey, GCMParameterSpec(LocalBiometricConstants.GCM_TAG_BITS, gcmIv))
                     doFinal(cipherWithTag)
                 }
-                String(decrypted, Charsets.UTF_8)
             } finally {
                 aesKeyBytes.fill(0)
                 gcmIv.fill(0)

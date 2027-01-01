@@ -115,10 +115,14 @@ class _SimpleAuthPageState extends State<SimpleAuthPage> {
       setState(() {
         if (result.success == true) {
           _lastResult =
-              'Success! Authenticated via ${result.authenticationType}';
+              'Success! Authenticated via ${result.authenticationType}'
+              '${result.failedAttempts != null ? '\nFailed attempts first: ${result.failedAttempts}' : ''}';
           _isLockedOut = false;
         } else {
-          _lastResult = 'Failed: ${result.code}\nError: ${result.error}';
+          _lastResult =
+              'Failed: ${result.code}\nError: ${result.error}'
+              '\nNative code: ${result.nativeErrorCode ?? '-'}'
+              '${result.failedAttempts != null ? '\nFailed attempts: ${result.failedAttempts}' : ''}';
           if (result.code == IdentityError.lockedOut ||
               result.code == IdentityError.lockedOutPermanent) {
             _isLockedOut = true;

@@ -109,8 +109,36 @@ class _HomePageState extends State<HomePage> {
             ),
             _buildStatusRow(
               'Biometric Types',
-              _availability?.availableBiometrics?.join(', ') ?? 'None',
+              _availability?.availableBiometrics
+                      ?.map((t) => t?.name)
+                      .join(', ') ??
+                  'None',
             ),
+            _buildStatusRow(
+              'Strong Biometric',
+              _availability?.hasStrongBiometric,
+            ),
+            _buildStatusRow('Weak Biometric', _availability?.hasWeakBiometric),
+            if (_availability?.weakOnly == true)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Text(
+                      'Only a weak biometric (such as face unlock) is set up. '
+                      'Signing and decryption need a fingerprint.',
+                      style: TextStyle(color: Colors.orange, fontSize: 12),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: () => _plugin.openBiometricEnrollment(),
+                      icon: const Icon(Icons.fingerprint),
+                      label: const Text('Add a fingerprint'),
+                    ),
+                  ],
+                ),
+              ),
             if (_availability?.reason != null)
               Padding(
                 padding: const EdgeInsets.only(top: 8),

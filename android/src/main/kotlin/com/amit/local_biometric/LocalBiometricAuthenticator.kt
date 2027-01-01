@@ -12,14 +12,34 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 sealed interface LocalAuthOutcome {
-    data class Success(val cryptoObject: BiometricPrompt.CryptoObject?, val authType: IdentityAuthType) : LocalAuthOutcome
+    // failedAttempts: non-matching fingers/faces reported via onAuthenticationFailed() before the
+    // prompt succeeded.
+    data class Success(
+        val cryptoObject: BiometricPrompt.CryptoObject?,
+        val authType: IdentityAuthType,
+        val failedAttempts: Int = 0
+    ) : LocalAuthOutcome
 }
+
+// A terminal BiometricPrompt error. Keeps the raw error code as the cause's message, which is the
+// shape LocalBiometricErrorMapper.mapToIdentityError has always read, and adds the mismatch count
+// so error results can report failedAttempts too. negativeIsFallback: the prompt's negative button
+// was the caller's fallbackButtonText, so ERROR_NEGATIVE_BUTTON (13) means userFallback rather
+// than userCanceled.
+class LocalAuthError(message: String, val rawCode: Int, val failedAttempts: Int, val negativeIsFallback: Boolean = false) :
+    SecurityException(message, Throwable(rawCode.toString()))
 
 class LocalBiometricAuthenticator(private val context: Context) {
 
+    private class AttemptCounter { var failed = 0 }
+
     private var currentPrompt: BiometricPrompt? = null
     private var currentContinuation: kotlinx.coroutines.CancellableContinuation<LocalAuthOutcome.Success>? = null
+    private var currentAttempts: AttemptCounter? = null
 
+    // Lists biometric *hardware*. Android has no public API saying which modality is class 3
+    // (strong), so FACE is listed even when face unlock is weak and can't unlock a key. Callers
+    // should use IdentityAvailability.hasStrongBiometric for that decision (see checkAvailability).
     fun detectBiometricTypes(): List<IdentityBiometricType> {
         val pm = context.packageManager
         val bm = BiometricManager.from(context)
@@ -42,27 +62,37 @@ class LocalBiometricAuthenticator(private val context: Context) {
         allowDeviceCredentials: Boolean,
         cryptoObject: BiometricPrompt.CryptoObject?,
         sensitiveTransaction: Boolean = false,
-        strength: IdentityBiometricStrength = IdentityBiometricStrength.STRONG
+        strength: IdentityBiometricStrength = IdentityBiometricStrength.STRONG,
+        fallbackText: String? = null
     ): LocalAuthOutcome.Success = suspendCancellableCoroutine { cont ->
         currentContinuation = cont
+        val attempts = AttemptCounter()
+        currentAttempts = attempts
         // A CryptoObject-bound prompt must always be BIOMETRIC_STRONG (Keystore keys only accept
         // class-3 auth), whatever the caller asked for.
         val effectiveStrength = if (cryptoObject != null) IdentityBiometricStrength.STRONG else strength
         val auths = getAuthenticators(allowDeviceCredentials, effectiveStrength)
         val credentialAllowed = (auths and BiometricManager.Authenticators.DEVICE_CREDENTIAL) != 0
+        // The fallback button takes the negative button's place, which only exists when the
+        // device credential isn't offered (androidx throws if both are set).
+        val fallback = fallbackText?.takeIf { it.isNotBlank() && !credentialAllowed }
         val callback = object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                if (cont.isActive) cont.resume(LocalAuthOutcome.Success(result.cryptoObject, mapAuthType(result.authenticationType)))
+                if (cont.isActive) cont.resume(LocalAuthOutcome.Success(result.cryptoObject, mapAuthType(result.authenticationType), attempts.failed))
                 clearIfCurrent(cont)
             }
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                if (cont.isActive) cont.resumeWithException(SecurityException("$errString", Throwable(errorCode.toString())))
+                if (cont.isActive) cont.resumeWithException(LocalAuthError("$errString", errorCode, attempts.failed, fallback != null))
                 clearIfCurrent(cont)
+            }
+            // Non-terminal: a finger/face was read but didn't match; the prompt stays open.
+            override fun onAuthenticationFailed() {
+                attempts.failed++
             }
         }
 
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle(title)
+            .setTitle(title.ifBlank { "Authenticate" })
             .setAllowedAuthenticators(auths)
             .apply {
                 if (!subtitle.isNullOrBlank()) setSubtitle(subtitle)
@@ -70,14 +100,14 @@ class LocalBiometricAuthenticator(private val context: Context) {
                 if (sensitiveTransaction) setConfirmationRequired(true)
                 // androidx throws if a negative button is set while device credential is allowed.
                 if (!credentialAllowed) {
-                    setNegativeButtonText(cancelText)
+                    setNegativeButtonText(fallback ?: cancelText.ifBlank { "Cancel" })
                 }
             }
             .build()
 
         activity.runOnUiThread {
             try {
-                activity.setTheme(androidx.appcompat.R.style.Theme_AppCompat_Light_DarkActionBar)
+                applyAppCompatThemeIfNeeded(activity)
                 val prompt = BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), callback)
                 currentPrompt = prompt
                 if (cryptoObject != null) prompt.authenticate(promptInfo, cryptoObject)
@@ -95,7 +125,25 @@ class LocalBiometricAuthenticator(private val context: Context) {
         if (currentContinuation === cont) {
             currentContinuation = null
             currentPrompt = null
+            currentAttempts = null
         }
+    }
+
+    // androidx.biometric shows its own fingerprint dialog (an AppCompat dialog) instead of the
+    // system BiometricPrompt on API < 28, and on some API 28 devices. That dialog crashes or renders
+    // wrongly under a non-AppCompat theme such as Flutter's default NormalTheme, so give the
+    // activity an AppCompat theme there. Everywhere else, and when the app already uses an AppCompat
+    // theme, leave the app's own theme untouched: setTheme() on the host activity is a visible side
+    // effect for the app.
+    private fun applyAppCompatThemeIfNeeded(activity: FragmentActivity) {
+        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) return
+        val attrs = activity.obtainStyledAttributes(androidx.appcompat.R.styleable.AppCompatTheme)
+        val isAppCompat = try {
+            attrs.hasValue(androidx.appcompat.R.styleable.AppCompatTheme_windowActionBar)
+        } finally {
+            attrs.recycle()
+        }
+        if (!isAppCompat) activity.setTheme(androidx.appcompat.R.style.Theme_AppCompat_Light_DarkActionBar)
     }
 
     // Resumes the in-flight authenticate() call, if any, with a `userCanceled`-coded failure
@@ -108,10 +156,12 @@ class LocalBiometricAuthenticator(private val context: Context) {
     fun stopAuthentication(): Boolean {
         val cont = currentContinuation ?: return false
         val prompt = currentPrompt
+        val failed = currentAttempts?.failed ?: 0
         currentContinuation = null
         currentPrompt = null
+        currentAttempts = null
         if (cont.isActive) {
-            cont.resumeWithException(SecurityException("Stopped by caller", Throwable("10")))
+            cont.resumeWithException(LocalAuthError("Stopped by caller", BiometricPrompt.ERROR_USER_CANCELED, failed))
         }
         prompt?.cancelAuthentication()
         return true

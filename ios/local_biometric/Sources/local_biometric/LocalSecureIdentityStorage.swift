@@ -4,43 +4,90 @@ import Security
 
 struct LocalBiometricConstants {
     static let servicePrefix = "com.amit.local_biometric"
+    static let defaultAliasSuffix = "default"
+    static let keyTagPrefix = "\(servicePrefix).key."
+
+    private static func suffix(_ alias: String?) -> String { alias ?? defaultAliasSuffix }
+
     static func biometricKeyTag(_ alias: String?) -> Data {
-        let tag = alias != nil ? "\(servicePrefix).key.\(alias!)" : "\(servicePrefix).key.default"
-        return tag.data(using: .utf8)!
+        return (keyTagPrefix + suffix(alias)).data(using: .utf8)!
     }
-    static func wrappedKeyService(_ alias: String?) -> String {
-        return alias != nil ? "\(servicePrefix).wrapped.\(alias!)" : "\(servicePrefix).wrapped.default"
+    static func wrappedKeyService(_ alias: String?) -> String { "\(servicePrefix).wrapped.\(suffix(alias))" }
+    static func domainStateService(_ alias: String?) -> String { "\(servicePrefix).domain.\(suffix(alias))" }
+    static func metaService(_ alias: String?) -> String { "\(servicePrefix).meta.\(suffix(alias))" }
+    static func rsaPublicKeyService(_ alias: String?) -> String { "\(servicePrefix).rsapub.\(suffix(alias))" }
+}
+
+// How an identity was created. Identities from 0.0.5 and earlier stored only `useCreds` (one
+// byte), so every other field is nil for them: callers must treat nil as "unknown".
+struct LocalIdentityMetadata {
+    var useCreds: Bool
+    var biometryCurrent: Bool?
+    var requireAuthentication: Bool?
+    var unlockedDeviceRequired: Bool?
+    var rsaKeySize: Int?
+
+    private static let version: UInt8 = 2
+
+    // Layout v2: [useCreds, version, biometryCurrent, requireAuth, unlockedRequired, rsaHi, rsaLo].
+    // Byte 0 stays `useCreds`, so a reader that only knows v1 still gets the right answer.
+    func encoded() -> Data {
+        let rsa = UInt16(clamping: rsaKeySize ?? 0)
+        return Data([
+            useCreds ? 1 : 0, Self.version,
+            (biometryCurrent ?? false) ? 1 : 0,
+            (requireAuthentication ?? true) ? 1 : 0,
+            (unlockedDeviceRequired ?? false) ? 1 : 0,
+            UInt8(rsa >> 8), UInt8(rsa & 0xFF),
+        ])
     }
-    static func domainStateService(_ alias: String?) -> String {
-        return alias != nil ? "\(servicePrefix).domain.\(alias!)" : "\(servicePrefix).domain.default"
-    }
-    static func metaService(_ alias: String?) -> String {
-        return alias != nil ? "\(servicePrefix).meta.\(alias!)" : "\(servicePrefix).meta.default"
-    }
-    static func rsaPublicKeyService(_ alias: String?) -> String {
-        return alias != nil ? "\(servicePrefix).rsapub.\(alias!)" : "\(servicePrefix).rsapub.default"
+
+    static func decode(_ d: Data) -> LocalIdentityMetadata? {
+        let b = [UInt8](d)
+        guard let first = b.first else { return nil }
+        var meta = LocalIdentityMetadata(useCreds: first == 1)
+        if b.count >= 7 && b[1] >= 2 {
+            meta.biometryCurrent = b[2] == 1
+            meta.requireAuthentication = b[3] == 1
+            meta.unlockedDeviceRequired = b[4] == 1
+            let rsa = Int(b[5]) << 8 | Int(b[6])
+            meta.rsaKeySize = rsa == 0 ? nil : rsa
+        }
+        return meta
     }
 }
 
 class LocalSecureIdentityStorage {
+
+    // Keychain accessibility for the plugin's own records of an identity (wrapped RSA key, RSA
+    // public key, metadata, domain state). Always ThisDeviceOnly: none of them is any use on
+    // another device, since the Secure Enclave key they belong to can't leave this one.
+    // An identity that needs authentication also needs a passcode (the Secure Enclave key is
+    // WhenPasscodeSet). One created with `requireAuthentication: false` must not: earlier
+    // versions stored its wrapped RSA key as WhenPasscodeSet anyway, so on a device without a
+    // passcode the save failed silently and the identity signed as EC while reporting RSA.
+    static func recordAccessibility(requireAuthentication: Bool, unlockedDeviceRequired: Bool) -> CFString {
+        if requireAuthentication { return kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly }
+        return unlockedDeviceRequired ? kSecAttrAccessibleWhenUnlockedThisDeviceOnly : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    }
 
     // `requireAuthentication: false` -- security-model change, see the pigeon doc comment on
     // IdentityEnrollmentConfig.requireAuthentication -- drops `.userPresence`/`.biometryAny`/
     // `.biometryCurrentSet` from the access control entirely (only `.privateKeyUsage` remains,
     // meaning any use of the key is unrestricted by biometric/passcode gating) and switches from
     // `kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly` (requires a passcode to even be set) to
-    // `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (device-bound, no passcode requirement).
-    func createEcKey(alias: String?, useCreds: Bool, biometryCurrent: Bool, requireAuthentication: Bool = true) -> SecKey? {
+    // `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (device-bound, no passcode requirement),
+    // or `WhenUnlockedThisDeviceOnly` with `unlockedDeviceRequired`.
+    func createEcKey(alias: String?, meta: LocalIdentityMetadata) -> (SecKey?, String?) {
+        let requireAuthentication = meta.requireAuthentication ?? true
         let flags: SecAccessControlCreateFlags
-        let accessible: CFString
         if requireAuthentication {
-            flags = [.privateKeyUsage, useCreds ? .userPresence : (biometryCurrent ? .biometryCurrentSet : .biometryAny)]
-            accessible = kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly
+            flags = [.privateKeyUsage, meta.useCreds ? .userPresence : ((meta.biometryCurrent ?? true) ? .biometryCurrentSet : .biometryAny)]
         } else {
             flags = [.privateKeyUsage]
-            accessible = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         }
-        guard let access = SecAccessControlCreateWithFlags(kCFAllocatorDefault, accessible, flags, nil) else { return nil }
+        let accessible = Self.recordAccessibility(requireAuthentication: requireAuthentication, unlockedDeviceRequired: meta.unlockedDeviceRequired ?? false)
+        guard let access = SecAccessControlCreateWithFlags(kCFAllocatorDefault, accessible, flags, nil) else { return (nil, "SecAccessControlCreateWithFlags failed") }
 
         let attributes: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
@@ -54,7 +101,10 @@ class LocalSecureIdentityStorage {
         ]
 
         var error: Unmanaged<CFError>?
-        guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else { return nil }
+        guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
+            let code = error.map { String(CFErrorGetCode($0.takeRetainedValue())) }
+            return (nil, code)
+        }
 
         if requireAuthentication {
             // Always baseline the domain state, not just for `.biometryCurrentSet` keys: even a
@@ -65,9 +115,11 @@ class LocalSecureIdentityStorage {
             // to track domain-state changes for.
             saveDomainState(alias: alias)
         }
-        saveMetadata(alias: alias, useCreds: useCreds)
-
-        return key
+        guard saveMetadata(alias: alias, meta: meta) else {
+            deleteIdentity(alias: alias)
+            return (nil, "Could not save identity metadata")
+        }
+        return (key, nil)
     }
 
     // Baseline domain-state snapshot for `alias`, as captured by the most recent
@@ -75,46 +127,16 @@ class LocalSecureIdentityStorage {
     // Returns nil if no snapshot has ever been saved (e.g. the key predates this feature, or
     // biometrics were unavailable at enrollment time).
     func getDomainState(alias: String?) -> Data? {
-        let service = LocalBiometricConstants.domainStateService(alias)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: service,
-            kSecReturnData as String: true
-        ]
-        var result: CFTypeRef?
-        if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess {
-            return result as? Data
-        }
-        return nil
+        readData(service: LocalBiometricConstants.domainStateService(alias))
     }
 
-    func saveWrappedRsa(alias: String?, wrapped: Data) {
-        let service = LocalBiometricConstants.wrappedKeyService(alias)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: service,
-            kSecValueData as String: wrapped,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly
-        ]
-        SecItemDelete(query as CFDictionary)
-        SecItemAdd(query as CFDictionary, nil)
+    @discardableResult
+    func saveWrappedRsa(alias: String?, wrapped: Data, accessible: CFString) -> Bool {
+        writeData(service: LocalBiometricConstants.wrappedKeyService(alias), data: wrapped, accessible: accessible)
     }
 
     func getWrappedRsa(alias: String?) -> Data? {
-        let service = LocalBiometricConstants.wrappedKeyService(alias)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: service,
-            kSecReturnData as String: true
-        ]
-        var result: CFTypeRef?
-        if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess {
-            return result as? Data
-        }
-        return nil
+        readData(service: LocalBiometricConstants.wrappedKeyService(alias))
     }
 
     // The wrapped RSA private key blob (saveWrappedRsa/getWrappedRsa above) can only be read back
@@ -122,32 +144,13 @@ class LocalSecureIdentityStorage {
     // that's unsuitable for a cheap `getIdentityStatus` lookup. The RSA *public* key isn't
     // secret, so it's persisted separately here (in DER SubjectPublicKeyInfo form) at enrollment
     // time so status queries can read it back without ever touching the EC key.
-    func saveRsaPublicKeySpki(alias: String?, spki: Data) {
-        let service = LocalBiometricConstants.rsaPublicKeyService(alias)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: service,
-            kSecValueData as String: spki,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly
-        ]
-        SecItemDelete(query as CFDictionary)
-        SecItemAdd(query as CFDictionary, nil)
+    @discardableResult
+    func saveRsaPublicKeySpki(alias: String?, spki: Data, accessible: CFString) -> Bool {
+        writeData(service: LocalBiometricConstants.rsaPublicKeyService(alias), data: spki, accessible: accessible)
     }
 
     func getRsaPublicKeySpki(alias: String?) -> Data? {
-        let service = LocalBiometricConstants.rsaPublicKeyService(alias)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: service,
-            kSecReturnData as String: true
-        ]
-        var result: CFTypeRef?
-        if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess {
-            return result as? Data
-        }
-        return nil
+        readData(service: LocalBiometricConstants.rsaPublicKeyService(alias))
     }
 
     func getEcKey(alias: String?, context: LAContext?) -> (SecKey?, OSStatus) {
@@ -163,80 +166,118 @@ class LocalSecureIdentityStorage {
 
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecSuccess {
-            let key = result as! SecKey
-            return (key, status)
+        if status == errSecSuccess, let result = result {
+            return ((result as! SecKey), status)
         }
         return (nil, status)
     }
 
     func deleteIdentity(alias: String?) {
-        let tag = LocalBiometricConstants.biometricKeyTag(alias)
-        let keyQuery: [String: Any] = [
+        SecItemDelete([
             kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: tag
-        ]
-        SecItemDelete(keyQuery as CFDictionary)
-
-        let wrappedQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: LocalBiometricConstants.wrappedKeyService(alias)
-        ]
-        SecItemDelete(wrappedQuery as CFDictionary)
-
-        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: LocalBiometricConstants.domainStateService(alias)] as CFDictionary)
-        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: LocalBiometricConstants.metaService(alias)] as CFDictionary)
-        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: LocalBiometricConstants.rsaPublicKeyService(alias)] as CFDictionary)
+            kSecAttrApplicationTag as String: LocalBiometricConstants.biometricKeyTag(alias)
+        ] as CFDictionary)
+        for service in [
+            LocalBiometricConstants.wrappedKeyService(alias),
+            LocalBiometricConstants.domainStateService(alias),
+            LocalBiometricConstants.metaService(alias),
+            LocalBiometricConstants.rsaPublicKeyService(alias),
+        ] {
+            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
+        }
     }
 
-    func deleteAllIdentities() {
-        SecItemDelete([kSecClass as String: kSecClassKey] as CFDictionary)
-        SecItemDelete([kSecClass as String: kSecClassGenericPassword] as CFDictionary)
+    // Deletes only what this plugin created. Earlier versions deleted *every* key and generic
+    // password in the app's Keychain -- including other libraries' data -- because the
+    // queries had no tag or service filter.
+    // Returns false if anything of ours is left.
+    func deleteAllIdentities() -> Bool {
+        for tag in ourKeyTags() {
+            SecItemDelete([kSecClass as String: kSecClassKey, kSecAttrApplicationTag as String: tag] as CFDictionary)
+        }
+        for service in ourServices() {
+            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
+        }
+        return ourKeyTags().isEmpty && ourServices().isEmpty
+    }
+
+    // The default identity's tag ends in "default", so it's reported as nil.
+    func listAliases() -> [String?] {
+        let aliases: [String?] = ourKeyTags().compactMap { tag in
+            guard let s = String(data: tag, encoding: .utf8), s.hasPrefix(LocalBiometricConstants.keyTagPrefix) else { return nil }
+            let suffix = String(s.dropFirst(LocalBiometricConstants.keyTagPrefix.count))
+            return suffix == LocalBiometricConstants.defaultAliasSuffix ? .some(nil) : .some(suffix)
+        }
+        return aliases.sorted { ($0 ?? "") < ($1 ?? "") }
+    }
+
+    // Attribute-only queries (no kSecReturnData/kSecReturnRef) never need the user, so they work
+    // even when the Keychain holds items behind Face ID -- ours or another library's.
+    private func attributeQuery(_ itemClass: CFString) -> [[String: Any]] {
+        let query: [String: Any] = [
+            kSecClass as String: itemClass,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return [] }
+        return result as? [[String: Any]] ?? []
+    }
+
+    private func ourKeyTags() -> [Data] {
+        let prefix = LocalBiometricConstants.keyTagPrefix.data(using: .utf8)!
+        return attributeQuery(kSecClassKey).compactMap { $0[kSecAttrApplicationTag as String] as? Data }
+            .filter { $0.starts(with: prefix) }
+    }
+
+    private func ourServices() -> [String] {
+        let prefix = LocalBiometricConstants.servicePrefix + "."
+        return Array(Set(attributeQuery(kSecClassGenericPassword).compactMap { $0[kSecAttrService as String] as? String }
+            .filter { $0.hasPrefix(prefix) }))
     }
 
     func saveDomainState(alias: String?) {
         let ctx = LAContext()
         _ = ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
         guard let state = ctx.evaluatedPolicyDomainState else { return }
+        writeData(service: LocalBiometricConstants.domainStateService(alias), data: state, accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
+    }
 
-        let service = LocalBiometricConstants.domainStateService(alias)
+    @discardableResult
+    private func saveMetadata(alias: String?, meta: LocalIdentityMetadata) -> Bool {
+        writeData(service: LocalBiometricConstants.metaService(alias), data: meta.encoded(), accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
+    }
+
+    func getMetadata(alias: String?) -> LocalIdentityMetadata? {
+        readData(service: LocalBiometricConstants.metaService(alias)).flatMap(LocalIdentityMetadata.decode)
+    }
+
+    // --- Generic password helpers ---
+
+    @discardableResult
+    private func writeData(service: String, data: Data, accessible: CFString) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: service
+            kSecAttrAccount as String: service,
         ]
-        let attrs: [String: Any] = [kSecValueData as String: state]
-        if SecItemUpdate(query as CFDictionary, attrs as CFDictionary) == errSecItemNotFound {
-            var add = query; add[kSecValueData as String] = state
-            SecItemAdd(add as CFDictionary, nil)
-        }
+        SecItemDelete(query as CFDictionary)
+        var add = query
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = accessible
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 
-    private func saveMetadata(alias: String?, useCreds: Bool) {
-        let service = LocalBiometricConstants.metaService(alias)
-        let data = Data([useCreds ? 1 : 0])
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: service
-        ]
-        if SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecItemNotFound {
-            var add = query; add[kSecValueData as String] = data
-            SecItemAdd(add as CFDictionary, nil)
-        }
-    }
-
-    func getMetadata(alias: String?) -> Bool? {
-        let service = LocalBiometricConstants.metaService(alias)
+    private func readData(service: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: service,
             kSecReturnData as String: true
         ]
-        var res: CFTypeRef?
-        if SecItemCopyMatching(query as CFDictionary, &res) == errSecSuccess, let d = res as? Data {
-            return d.first == 1
+        var result: CFTypeRef?
+        if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess {
+            return result as? Data
         }
         return nil
     }

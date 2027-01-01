@@ -193,6 +193,36 @@ class _ManagementPageState extends State<ManagementPage> {
               ),
             ),
             const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: () => _runAction(() async {
+                      final aliases = await _plugin.listIdentityAliases();
+                      if (aliases.isEmpty) return 'No identities.';
+                      return aliases.map((a) => a ?? '(default)').join('\n');
+                    }),
+                    child: const Text('List Identities'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: () => _runAction(() async {
+                      final rsa = await _plugin.supportedKeySizes(
+                        IdentitySignatureType.rsa,
+                      );
+                      final ec = await _plugin.supportedKeySizes(
+                        IdentitySignatureType.ecdsa,
+                      );
+                      return 'RSA: $rsa\nECDSA: $ec';
+                    }),
+                    child: const Text('Key Sizes'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
               child: ElevatedButton(

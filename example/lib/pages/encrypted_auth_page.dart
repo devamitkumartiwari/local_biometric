@@ -134,7 +134,9 @@ class _EncryptedAuthPageState extends State<EncryptedAuthPage> {
       setState(() {
         if (result is IdentitySignatureResult) {
           _lastResult =
-              'Signature Result: code=${result.code}, algo=${result.algorithm}';
+              'Signature Result: code=${result.code}, algo=${result.algorithm}'
+              '${result.nativeErrorCode != null ? ', native=${result.nativeErrorCode}' : ''}'
+              '${result.failedAttempts != null ? ', failedAttempts=${result.failedAttempts}' : ''}';
         } else {
           _lastResult = result.toString();
         }

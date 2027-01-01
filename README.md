@@ -5,12 +5,12 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![platforms](https://img.shields.io/badge/platform-android%20%7C%20ios%20%7C%20macos%20%7C%20windows-lightgrey.svg)](#platform-support)
 
-Fingerprint, face and passcode authentication for Flutter, plus **hardware-backed keys** that sign
-and decrypt only after the user proves it's them.
+**Biometric sign-in and hardware-backed keys for Flutter.**
 
-Check that the user is present in three lines. Or create an RSA or ECDSA key pair inside the
-**Secure Enclave** (iOS/macOS) or **Android Keystore/StrongBox**. The private key never leaves
-the secure hardware, not even to your Dart code.
+Confirm the user is present with fingerprint, face or passcode. Or go further: create an RSA or
+ECDSA key pair inside the **Secure Enclave** (iOS/macOS) or **Android Keystore / StrongBox**, and
+sign or decrypt only after the user approves. The private key never leaves the secure hardware,
+not even to your Dart code.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/devamitkumartiwari/local_biometric/main/doc/screenshots/home.png" width="200" alt="Example app home screen">
@@ -19,19 +19,40 @@ the secure hardware, not even to your Dart code.
   <img src="https://raw.githubusercontent.com/devamitkumartiwari/local_biometric/main/doc/screenshots/management.png" width="200" alt="Identity status and revoke">
 </p>
 
+## Highlights
+
+- 🔐 **Keys in secure hardware.** RSA-2048/3072 and ECDSA P-256 (plus P-384 on Android), with
+  StrongBox, TEE or Secure Enclave backing, reported as `securityLevel`.
+- ✍️ **Sign and decrypt behind a biometric prompt.** Strings or raw bytes; standard
+  `SHA256withRSA` / `SHA256withECDSA` signatures that any server library verifies.
+- 🧾 **Android key attestation.** Pass a server challenge and get the certificate chain back.
+- 👆 **Presence checks** with your own prompt text, PIN/passcode fallback and a custom fallback
+  button.
+- 🔄 **Biometric-change events.** Know when a fingerprint or face was added, so you can ask the
+  user to enroll again.
+- 🛡️ **Safe by default.** Input is checked before any prompt, re-enrolling never loses the old
+  key on failure, and revoking touches only this plugin's keys.
+- 🧩 **One error enum everywhere.** Calls don't throw for normal failures; every result carries an
+  `IdentityError` with `isRecoverable` and a ready-to-show `userMessage`.
+- 🧪 **Testable.** Pass a fake API to `LocalBiometric(api: ...)` in unit tests.
+
 ## Install
 
 ```yaml
 dependencies:
-  local_biometric: ^0.0.5
+  local_biometric: ^0.0.6
 ```
 
 ```dart
 import 'package:local_biometric/local_biometric.dart';
 ```
 
-**Android:** make your `MainActivity` extend `FlutterFragmentActivity`. Flutter's template uses
-`FlutterActivity`, so this is one change:
+Requires **Android 7.0+ (API 24)**, **iOS 16+**, **macOS 13+** or **Windows 10+**
+([partial support](#platform-support)).
+
+### Android
+
+Make `MainActivity` extend `FlutterFragmentActivity`:
 
 ```kotlin
 import io.flutter.embedding.android.FlutterFragmentActivity
@@ -39,85 +60,82 @@ import io.flutter.embedding.android.FlutterFragmentActivity
 class MainActivity : FlutterFragmentActivity()
 ```
 
-**Android permissions.** The plugin uses two permissions:
+The permissions are added for you and granted at install time, so the user never sees a dialog:
 
 | Permission | Android version | Used for |
 |---|---|---|
 | `USE_BIOMETRIC` | 9+ (API 28+) | The system biometric prompt: fingerprint, face and iris. |
-| `USE_FINGERPRINT` | 7–8.1 (API 24–27) | Fingerprint on older phones, which have no biometric prompt. |
+| `USE_FINGERPRINT` | 7–8.1 (API 24–27) | Fingerprint on older phones. |
 
-Both are added to your app automatically, so you don't need to edit `AndroidManifest.xml`.
-Android grants them at install time, so the user never sees a permission dialog. You can still
-declare them yourself if you want them visible; that's harmless:
+No camera permission is needed: the system runs the face scan itself.
+[More about permissions](doc/advanced.md#android-permissions)
 
-```xml
-<uses-permission android:name="android.permission.USE_BIOMETRIC" />
-<uses-permission android:name="android.permission.USE_FINGERPRINT" />
-```
+### iOS
 
-[more about permissions](doc/advanced.md#android-permissions)
-
-**iOS:** add a Face ID reason to `ios/Runner/Info.plist`:
+Add a Face ID reason to `ios/Runner/Info.plist`:
 
 ```xml
 <key>NSFaceIDUsageDescription</key>
 <string>Confirm it's you to sign in.</string>
 ```
 
-Needs **Android 7.0+ (API 24)**, **iOS 16+** or **macOS 13+**. Windows support is partial; see
-[Platform support](#platform-support).
+Set the deployment target to 16.0 (Runner → General → Minimum Deployments).
 
-**iOS and macOS need Swift Package Manager.** There's no CocoaPods podspec. Other plugins in your
-app can still use CocoaPods. If SPM is off in your Flutter setup, turn it on with
-`flutter config --enable-swift-package-manager`.
+### iOS and macOS: Swift Package Manager
 
-Set your app's iOS deployment target to 16.0 in Xcode
-(Runner → General → Minimum Deployments). If a build fails with *"requires minimum platform
-version 16.0 … but this target supports 15.0"* even though you already did, run the build again or
-run `flutter clean`. Flutter's build tool can reset its generated plugin package to iOS 15.0 when
-your dependencies have just changed, and the next build sets it back to 16.0.
+The plugin ships as a Swift package only (no CocoaPods podspec). Other plugins in your app can
+still use CocoaPods. If SPM is off, turn it on:
+
+```bash
+flutter config --enable-swift-package-manager
+```
+
+If a build fails with *"requires minimum platform version 16.0 … but this target supports 15.0"*
+after you set the target, build again or run `flutter clean`. Flutter can briefly reset its
+generated plugin package to 15.0 right after your dependencies change.
 
 ## Quick start
-
-**1. Check that the user is present.** No keys are involved:
 
 ```dart
 final biometric = LocalBiometric();
 
-final result = await biometric.verifyPresence(promptMessage: "Confirm it's you");
-if (result.success == true) {
-  // unlocked
+// 1. Is the user present? No keys involved.
+final presence = await biometric.verifyPresence(promptMessage: "Confirm it's you");
+if (presence.success == true) { /* unlocked */ }
+
+// 2. Create a hardware key and register its public key with your server.
+final key = await biometric.enrollIdentity(keyAlias: 'login_key');
+await api.register(key.publicKey!);
+
+// 3. Sign a server challenge. The user sees a biometric prompt.
+final sig = await biometric.signPayload(payload: challenge, keyAlias: 'login_key');
+
+// 4. Check the result code. Calls don't throw for normal failures.
+if (sig.code == IdentityError.success) {
+  await api.verify(challenge, sig.signature!);
+} else {
+  print(sig.code!.userMessage);
 }
 ```
 
-**2. Create a hardware key** and send its public key to your server:
+## API at a glance
 
-```dart
-final key = await biometric.enrollIdentity(keyAlias: 'login_key');
-await api.register(key.publicKey!);
-```
-
-**3. Sign with it.** The user sees a biometric prompt, and your server verifies the signature:
-
-```dart
-final sig = await biometric.signPayload(payload: challenge, keyAlias: 'login_key');
-await api.verify(challenge, sig.signature!);
-```
-
-**4. Handle failures.** Calls don't throw for normal failures. Every result has a `code`:
-
-```dart
-if (sig.code != IdentityError.success) print(sig.code!.userMessage);
-```
-
-## Features
-
-| Group | Features |
-|---|---|
-| [Presence](#presence) | [Check availability](#check-availability) · [Verify presence](#verify-presence) · [PIN fallback](#pin--passcode-fallback) |
-| [Hardware keys](#hardware-keys) | [Enroll](#enroll-an-identity) · [Sign](#sign) · [Decrypt](#decrypt) · [Status & revoke](#status--revoke) · [Several keys](#several-keys) |
-| [Staying in control](#staying-in-control) | [Biometric changes](#react-to-biometric-changes) · [Cancel a prompt](#cancel-a-prompt) · [Survive backgrounding](#survive-backgrounding) · [Lockouts](#lockouts) |
-| [Errors](#errors) | One error enum on every platform, with `isRecoverable` and `userMessage` |
+| Method | What it does | Prompt |
+|---|---|---|
+| [`checkAvailability()`](#check-availability) | Biometric hardware, strong/weak status, and why not if unavailable | – |
+| `isDeviceSecure()` | Whether a screen lock is set | – |
+| [`verifyPresence()`](#verify-presence) | Confirms the user is there | ✅ |
+| [`enrollIdentity()`](#enroll-an-identity) | Creates a key pair, returns the public key | optional |
+| [`signPayload()` / `signPayloadBytes()`](#sign) | Signs a string or bytes | ✅ |
+| [`decryptPayload()` / `decryptPayloadBytes()`](#decrypt) | Decrypts to text or bytes | ✅ |
+| [`withDecryptedBytes()`](#decrypt) | Decrypts, runs your callback, then zeroes the plaintext | ✅ |
+| [`getIdentityStatus()`](#status--revoke) | Algorithm, size, security level, validity | – |
+| [`listIdentityAliases()`](#status--revoke) | Every key this plugin created | – |
+| `supportedKeySizes(type)` | Key sizes this device can create | – |
+| [`revokeIdentity()` / `revokeAllIdentities()`](#status--revoke) | Deletes keys | – |
+| [`onIdentityChanged`](#react-to-biometric-changes) / `acknowledgeIdentityChange()` | Biometric-change events | – |
+| [`stopAuthentication()`](#cancel-a-prompt) | Closes the prompt that's showing | – |
+| `openBiometricEnrollment()` | Opens Android's "add a fingerprint" screen | – |
 
 ---
 
@@ -125,22 +143,24 @@ if (sig.code != IdentityError.success) print(sig.code!.userMessage);
 
 ### Check availability
 
-Find out whether biometrics can be used, which kinds the device has, and why not if it can't.
-
 ```dart
 final a = await biometric.checkAvailability();
-print(a.canAuthenticate);      // true / false
-print(a.availableBiometrics);  // [fingerprint, face, ...]
-print(a.reason);               // e.g. NOT_ENROLLED, lockedOut
+a.canAuthenticate;      // true / false
+a.availableBiometrics;  // hardware: [fingerprint, face, ...]
+a.hasStrongBiometric;   // needed for hardware keys (sign/decrypt)
+a.reason;               // e.g. NOT_ENROLLED, lockedOut
 
-final hasLockScreen = await biometric.isDeviceSecure(); // keys need a PIN/passcode set
+if (a.weakOnly == true) {
+  // e.g. face unlock but no fingerprint: keys won't work until one is added
+  await biometric.openBiometricEnrollment(); // Android; returns false elsewhere
+}
 ```
 
-[example](example/lib/pages/home_page.dart)
+On Android, `availableBiometrics` lists hardware, not strength: a weak face unlock still shows
+up as `face`. Use `hasStrongBiometric` to decide.
+[More](doc/advanced.md#strong-and-weak-biometrics-android)
 
 ### Verify presence
-
-A biometric prompt with your own text. Good for "unlock this screen" or "confirm this payment".
 
 ```dart
 final result = await biometric.verifyPresence(
@@ -151,15 +171,15 @@ final result = await biometric.verifyPresence(
     sensitiveTransaction: true, // Android: needs a tap even after a passive face match
   ),
 );
-print(result.authenticationType); // biometric or credential
+result.authenticationType; // biometric or credential
 ```
 
-[example](example/lib/pages/simple_auth_page.dart) ·
+[Example](example/lib/pages/simple_auth_page.dart) ·
 [all options](doc/advanced.md#presencepromptconfig-verifypresence)
 
 ### PIN / passcode fallback
 
-Let the user enter their device PIN when biometrics fail or aren't set up.
+Let the device PIN stand in for biometrics, or show your own fallback button:
 
 ```dart
 await biometric.verifyPresence(
@@ -169,6 +189,9 @@ await biometric.verifyPresence(
     biometricStrength: IdentityBiometricStrength.weak, // also allows PIN on Android 7–10
   ),
 );
+
+// Or: a button that returns IdentityError.userFallback so you can show your own login.
+config: PresencePromptConfig(fallbackButtonText: 'Use password'),
 ```
 
 [Android version differences](doc/advanced.md#android-version-differences)
@@ -179,33 +202,45 @@ await biometric.verifyPresence(
 
 ### Enroll an identity
 
-Creates a key pair in secure hardware. Use RSA-2048 (the default) or ECDSA P-256.
-
 ```dart
+final sizes = await biometric.supportedKeySizes(IdentitySignatureType.ecdsa); // e.g. [256, 384]
+
 final key = await biometric.enrollIdentity(
   keyAlias: 'login_key',
   keyFormat: IdentityKeyFormat.pem,
   config: IdentityEnrollmentConfig(
     signatureType: IdentitySignatureType.ecdsa,
-    enforceBiometric: true, // prompt during enrollment too
-    failIfExists: true,     // don't replace an existing key
+    enforceBiometric: true,       // prompt during enrollment too
+    failIfExists: true,           // don't replace an existing key
+    requireHardwareBacked: true,  // fail rather than create a software key
+    attestationChallenge: nonce,  // Android: returns attestationCertificateChain
   ),
 );
-print(key.publicKey); // -----BEGIN PUBLIC KEY----- ...
+key.publicKey;      // -----BEGIN PUBLIC KEY----- ...
+key.securityLevel;  // strongBox, trustedEnvironment, secureEnclave, ...
 ```
 
-More options you can set in `IdentityEnrollmentConfig`:
-- `enableDecryption`: the identity can also decrypt.
-- `useDeviceCredentials`: the PIN can unlock the key as well.
-- `setInvalidatedByBiometricEnrollment: false`: the key survives a new fingerprint.
-- `requireAuthentication: false`: no prompt at all. Background use only.
+| `IdentityEnrollmentConfig` option | Effect |
+|---|---|
+| `signatureType` / `keySize` | RSA 2048 (default) or 3072; ECDSA 256, or 384 on Android |
+| `enableDecryption` | The identity can also decrypt |
+| `useDeviceCredentials` | The device PIN can unlock the key as well |
+| `setInvalidatedByBiometricEnrollment: false` | The key survives a new fingerprint or face |
+| `requireHardwareBacked` | Fail instead of creating a key outside secure hardware |
+| `unlockedDeviceRequired` | The key only works while the device is unlocked |
+| `attestationChallenge` | Android key attestation chain for your server |
+| `fallbackButtonText` | A fallback button that returns `userFallback` |
+| `requireAuthentication: false` | No prompt at all. Background use only. |
 
-[example](example/lib/pages/encrypted_auth_page.dart) ·
+If the device has no screen lock, no usable biometric, or doesn't support an option, enrollment
+fails **before** it touches an existing key under the same alias.
+
+[Example](example/lib/pages/encrypted_auth_page.dart) ·
 [all options](doc/advanced.md#identityenrollmentconfig-enrollidentity)
 
 ### Sign
 
-Sign a string or raw bytes. Each signature needs a fresh biometric approval.
+Each signature needs a fresh biometric approval.
 
 ```dart
 final sig = await biometric.signPayload(
@@ -213,20 +248,19 @@ final sig = await biometric.signPayload(
   keyAlias: 'login_key',
   promptMessage: 'Sign in',
 );
-print(sig.signature);      // base64 (or hex)
-print(sig.signatureBytes); // raw bytes
+sig.signature;      // base64 (or hex)
+sig.signatureBytes; // raw bytes
 
-// bytes instead of a string:
 await biometric.signPayloadBytes(payload: utf8.encode('{"amount":25}'), keyAlias: 'login_key');
 ```
 
-Signatures are `SHA256withRSA` or `SHA256withECDSA` and verify with any standard library.
-[server guide](doc/advanced.md#server-side-integration)
+Signatures are `SHA256withRSA` or `SHA256withECDSA` (`SHA384withECDSA` for P-384).
+[Server guide](doc/advanced.md#server-side-integration)
 
 ### Decrypt
 
-Your server encrypts to the identity's public key. Only this device, after a biometric check, can
-read it.
+Your server encrypts to the identity's public key; only this device, after a biometric check,
+can read it.
 
 ```dart
 await biometric.enrollIdentity(
@@ -235,28 +269,39 @@ await biometric.enrollIdentity(
 );
 
 final d = await biometric.decryptPayload(payload: encryptedBase64, keyAlias: 'vault_key');
-print(d.decryptedData);
+d.decryptedData; // String
+
+// Binary plaintext, overwritten with zeros when your callback returns:
+await biometric.withDecryptedBytes(
+  payload: ciphertextBytes,
+  keyAlias: 'vault_key',
+  use: (plaintext) => storeKeyMaterial(plaintext),
+);
 ```
 
 [Which encryption to use on your server](doc/advanced.md#encryption-for-decryptpayload)
 
 ### Status & revoke
 
-Look at a key without a prompt, or delete it.
+No prompt needed.
 
 ```dart
-final info = await biometric.getIdentityStatus(keyAlias: 'login_key');
-print('${info.exists} ${info.algorithm} ${info.keySize}');
+final info = await biometric.getIdentityStatus(keyAlias: 'login_key', checkValidity: true);
+info.exists; info.isValid; info.algorithm; info.keySize; info.securityLevel;
+
+final aliases = await biometric.listIdentityAliases(); // null = the default key
 
 await biometric.revokeIdentity(keyAlias: 'login_key'); // one key
 await biometric.revokeAllIdentities();                 // every key this plugin made
 ```
 
-[example](example/lib/pages/management_page.dart)
+`getIdentityStatus` and `listIdentityAliases` throw `PlatformException(notAvailable)` if the key
+store can't be read. Retry rather than treating the key as missing.
+[Example](example/lib/pages/management_page.dart)
 
 ### Several keys
 
-Give each purpose its own `keyAlias`. If you leave it out, the plugin uses one default key.
+Give each purpose its own `keyAlias`. Leave it out to use one default key.
 
 ```dart
 await biometric.enrollIdentity(keyAlias: 'login_key');
@@ -269,8 +314,7 @@ await biometric.enrollIdentity(keyAlias: 'payment_key');
 
 ### React to biometric changes
 
-By default, a key stops working when the user adds or removes a fingerprint or face. Listen for
-that change so you can ask the user to enroll again:
+By default a key stops working when the user adds or removes a fingerprint or face:
 
 ```dart
 biometric.onIdentityChanged.listen((status) async {
@@ -282,34 +326,26 @@ biometric.onIdentityChanged.listen((status) async {
 });
 ```
 
-[example](example/lib/pages/management_page.dart)
-
 ### Cancel a prompt
 
-Close the prompt that's showing, for example on a timeout or when the user leaves the screen.
-
 ```dart
-await biometric.stopAuthentication();
+await biometric.stopAuthentication(); // the call returns userCanceled
 ```
 
 ### Survive backgrounding
 
-If the app goes to the background while the prompt is open, the call runs again from the start
-when the user comes back.
+If the app goes to the background while a prompt is open, the call starts again from the
+beginning when the user returns:
 
 ```dart
-await biometric.signPayload(
-  payload: challenge,
-  keyAlias: 'login_key',
-  config: IdentitySignatureConfig(persistAcrossBackgrounding: true),
-);
+config: IdentitySignatureConfig(persistAcrossBackgrounding: true),
 ```
 
-[how it works](doc/advanced.md#how-persistacrossbackgrounding-works)
+[How it works](doc/advanced.md#how-persistacrossbackgrounding-works)
 
 ### Lockouts
 
-After too many failed attempts, biometrics lock. Entering the device passcode unlocks them again.
+After too many failed attempts biometrics lock; the device passcode unlocks them:
 
 ```dart
 if (result.code == IdentityError.lockedOut ||
@@ -328,7 +364,8 @@ if (result.code == IdentityError.lockedOut ||
 
 ## Errors
 
-Every result carries an `IdentityError` code, and it's the same on every platform.
+Every result carries the same `IdentityError` codes on every platform, plus `nativeErrorCode`
+(the raw platform code) and, on Android, `failedAttempts`.
 
 ```dart
 final code = result.code ?? IdentityError.unknown;
@@ -342,16 +379,42 @@ if (code.isRecoverable) {
 }
 ```
 
-[All 18 codes and what they mean](doc/advanced.md#error-codes)
+Bad input (prompt text over 512 characters or with control characters, payloads over 16 MiB,
+reserved aliases such as `default`) returns `invalidInput` **before** any prompt appears.
+[Input checks](doc/advanced.md#input-checks) ·
+[all error codes](doc/advanced.md#error-codes)
+
+## Testing
+
+Pass a fake API to unit-test your app's logic without a device:
+
+```dart
+class FakeApi extends LocalBiometricApi {
+  @override
+  Future<PresencePromptResult> verifyPresence(
+    String promptMessage,
+    PresencePromptConfig? config,
+  ) async => PresencePromptResult(success: true, code: IdentityError.success);
+}
+
+final biometric = LocalBiometric(api: FakeApi());
+```
+
+For the real thing, use a physical device: emulators can't fully use secure hardware. On an
+Android emulator, `adb -e emu finger touch 1` simulates a fingerprint.
 
 ## Platform support
 
 | | Android | iOS | macOS | Windows |
 |---|---|---|---|---|
-| Presence check | ✅ | ✅ | ✅ | ⚠️ stub |
-| Enroll & sign | ✅ | ✅ | ✅ | ✅ RSA only |
+| Presence check | ✅ | ✅ | ✅ | ✅ Windows Hello |
+| Enroll & sign | ✅ | ✅ | ✅ | ✅ RSA-2048 only |
+| RSA-3072 | ✅ | ✅ | ✅ | ❌ |
+| ECDSA P-256 / P-384 | ✅ / ✅ | ✅ / ❌ | ✅ / ❌ | ❌ |
 | Decrypt | ✅ | ✅ | ✅ | ⚠️ experimental |
-| Biometric change events, cancel | ✅ | ✅ | ✅ | ❌ |
+| Status, list, revoke | ✅ | ✅ | ✅ | ✅ |
+| Key attestation | ✅ | ❌ | ❌ | ❌ |
+| Biometric-change events, cancel | ✅ | ✅ | ✅ | ❌ |
 | Secure hardware | StrongBox / TEE | Secure Enclave | Secure Enclave | TPM |
 
 Some features depend on the Android version; for example, PIN fallback for keys needs Android 11.
@@ -360,47 +423,48 @@ See [Android version differences](doc/advanced.md#android-version-differences) a
 
 ## Good to know
 
-- **Test on a real device.** Emulators can't fully use secure hardware. On an Android emulator,
-  `adb -e emu finger touch 1` simulates a fingerprint.
-- **A screen lock is required.** If the user removes it, the system permanently invalidates every key.
-- **The private key never reaches Dart.** You only ever get the public key, signatures and
-  decrypted data.
+- **The private key never reaches Dart.** You only get the public key, signatures and decrypted
+  data.
+- **A screen lock is required for keys.** Removing it permanently invalidates every key.
 - **Lockouts can't be reset in code.** Only the user's passcode clears them.
+- **On iOS, RSA keys are wrapped.** The Secure Enclave only holds EC keys, so an RSA key is stored
+  encrypted by one. [Details](doc/advanced.md#how-rsa-works-on-iosmacos)
 
 More in [Limitations & known issues](doc/advanced.md#limitations--known-issues).
 
-## What's new in 0.0.5
+## What's new in 0.0.6
 
-- **Android 7.0+:** the minimum Android version dropped from 9 to 7.
-- **Ready for Flutter 3.50:** no more Kotlin-plugin build warning.
-- **Smoother on Android:** key creation and crypto no longer run on the UI thread.
-- **Fixes:** `biometricStrength` now works, and PIN fallback for presence checks now works on
-  Android 7–10.
-- **iOS/macOS: Swift Package Manager only.** The CocoaPods podspecs are gone; apps need SPM
-  turned on. Other plugins in your app can still use CocoaPods.
-- **Newer Android libraries:** `androidx.biometric` 1.4.0-rc01 (was an alpha), `appcompat`
-  1.8.0, `lifecycle-common` 2.11.1.
-- No changes to the Dart API, iOS, macOS or Windows code, or existing keys.
+- **Decrypt bytes** with `decryptPayloadBytes` and `withDecryptedBytes`.
+- **More key options:** RSA-3072, ECDSA P-384 (Android), `requireHardwareBacked`,
+  `unlockedDeviceRequired` and Android key attestation.
+- **Key details:** `securityLevel`, `listIdentityAliases()` and `supportedKeySizes()`.
+- **Fallback button** on every prompt, with the new `userFallback` error.
+- **Clearer errors:** `timeout`, `unableToProcess`, `vendorError`, `keyNotAuthorized` and more,
+  plus `nativeErrorCode` and `failedAttempts`.
+- **Strong vs. weak biometrics** on `checkAvailability()`, and `openBiometricEnrollment()`.
+- **Important fixes:** `revokeAllIdentities` no longer wipes other libraries' Keychain data on
+  iOS/macOS, and a failed re-enrollment no longer deletes the old key.
 
-See [CHANGELOG.md](CHANGELOG.md) for everything.
+Upgrading needs a small change or two. See [CHANGELOG.md](CHANGELOG.md#006).
 
 ## Example app
 
-[`example/`](example) has one page each for presence checks, hardware keys and key management. To
-run it: `cd example && flutter run`.
+[`example/`](example) has one page each for presence checks, hardware keys and key management:
+
+```bash
+cd example && flutter run
+```
 
 ## Learn more
 
-- [Advanced guide](doc/advanced.md): every option, result field and error code, plus server-side
+- [Advanced guide](doc/advanced.md): every option, result field and error code, server-side
   formats and platform details
 - [CHANGELOG.md](CHANGELOG.md)
 
 ## Contributing
 
 Issues and pull requests are welcome on
-[GitHub](https://github.com/devamitkumartiwari/local_biometric/issues). For an architecture
-overview, see
-[CLAUDE.md](https://github.com/devamitkumartiwari/local_biometric/blob/main/CLAUDE.md).
+[GitHub](https://github.com/devamitkumartiwari/local_biometric/issues).
 For support or business inquiries, see the [web portal](https://hireamit.web.app/).
 
 ## License
